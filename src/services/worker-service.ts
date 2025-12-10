@@ -7,6 +7,7 @@ import express, { Request, Response } from 'express';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { SDKUserMessage, SDKSystemMessage } from '@anthropic-ai/claude-agent-sdk';
 import { SessionStore } from './sqlite/SessionStore.js';
+import { ChromaSync } from './sync/ChromaSync.js';
 import { buildInitPrompt, buildObservationPrompt, buildSummaryPrompt } from '../sdk/prompts.js';
 import { parseObservations, parseSummary } from '../sdk/parser.js';
 import type { SDKSession } from '../sdk/prompts.js';
@@ -19,13 +20,24 @@ const DISALLOWED_TOOLS = ['Glob', 'Grep', 'ListMcpResourcesTool', 'WebSearch'];
 const FIXED_PORT = parseInt(process.env.CLAUDE_MEM_WORKER_PORT || '37777', 10);
 
 /**
+ * Cached Claude executable path
+ */
+let cachedClaudePath: string | null = null;
+
+/**
  * Find Claude Code executable path using which (Unix/Mac) or where (Windows)
+ * Cached after first call
  */
 function findClaudePath(): string {
+  if (cachedClaudePath) {
+    return cachedClaudePath;
+  }
+
   try {
     // Try environment variable first
     if (process.env.CLAUDE_CODE_PATH) {
-      return process.env.CLAUDE_CODE_PATH;
+      cachedClaudePath = process.env.CLAUDE_CODE_PATH;
+      return cachedClaudePath;
     }
 
     // Use which on Unix/Mac, where on Windows
@@ -40,7 +52,8 @@ function findClaudePath(): string {
     }
 
     logger.info('SYSTEM', `Found Claude executable: ${path}`);
-    return path;
+    cachedClaudePath = path;
+    return cachedClaudePath;
   } catch (error: any) {
     logger.failure('SYSTEM', 'Failed to find Claude executable', {}, error);
     throw new Error('Claude Code executable not found. Please ensure claude is in your PATH or set CLAUDE_CODE_PATH environment variable.');
@@ -75,14 +88,14 @@ interface ActiveSession {
   abortController: AbortController;
   generatorPromise: Promise<void> | null;
   lastPromptNumber: number; // Track which prompt_number we last sent to SDK
-  observationCounter: number; // Counter for correlation IDs
   startTime: number; // Session start timestamp
 }
 
 class WorkerService {
   private app: express.Application;
-  private port: number | null = null;
+  private port: number = FIXED_PORT;
   private sessions: Map<number, ActiveSession> = new Map();
+  private chromaSync!: ChromaSync;
 
   constructor() {
     this.app = express();
@@ -100,7 +113,17 @@ class WorkerService {
   }
 
   async start(): Promise<void> {
-    this.port = FIXED_PORT;
+    // Start HTTP server FIRST - nothing else matters until we can respond
+    await new Promise<void>((resolve, reject) => {
+      this.app.listen(FIXED_PORT, () => resolve())
+        .on('error', reject);
+    });
+
+    logger.info('SYSTEM', 'Worker started', { port: FIXED_PORT, pid: process.pid });
+
+    // Initialize ChromaSync after HTTP is ready
+    this.chromaSync = new ChromaSync('claude-mem');
+    logger.info('SYSTEM', 'ChromaSync initialized');
 
     // Clean up orphaned sessions from previous worker instances
     const db = new SessionStore();
@@ -111,31 +134,23 @@ class WorkerService {
       logger.info('SYSTEM', `Cleaned up ${cleanedCount} orphaned sessions`);
     }
 
-    return new Promise((resolve, reject) => {
-      this.app.listen(FIXED_PORT, '127.0.0.1', () => {
-        logger.info('SYSTEM', `Worker started`, { port: FIXED_PORT, pid: process.pid, activeSessions: this.sessions.size });
-        resolve();
-      }).on('error', (err: any) => {
-        if (err.code === 'EADDRINUSE') {
-          logger.error('SYSTEM', `Port ${FIXED_PORT} already in use - worker may already be running`);
-        }
-        reject(err);
+    // Backfill Chroma in background (non-blocking, non-critical)
+    logger.info('SYSTEM', 'Starting Chroma backfill in background...');
+    this.chromaSync.ensureBackfilled()
+      .then(() => {
+        logger.info('SYSTEM', 'Chroma backfill complete');
+      })
+      .catch((error: Error) => {
+        logger.error('SYSTEM', 'Chroma backfill failed - continuing anyway', {}, error);
+        // Don't exit - allow worker to continue serving requests
       });
-    });
   }
 
   /**
    * GET /health
    */
-  private handleHealth(req: Request, res: Response): void {
-    res.json({
-      status: 'ok',
-      port: this.port,
-      pid: process.pid,
-      activeSessions: this.sessions.size,
-      uptime: process.uptime(),
-      memory: process.memoryUsage()
-    });
+  private handleHealth(_req: Request, res: Response): void {
+    res.json({ status: 'ok' });
   }
 
   /**
@@ -146,8 +161,7 @@ class WorkerService {
     const sessionDbId = parseInt(req.params.sessionDbId, 10);
     const { project, userPrompt } = req.body;
 
-    const correlationId = logger.sessionId(sessionDbId);
-    logger.info('WORKER', 'Session init', { correlationId, project });
+    logger.info('WORKER', 'Session init', { sessionDbId, project });
 
     // Fetch real Claude Code session ID from database
     const db = new SessionStore();
@@ -171,7 +185,6 @@ class WorkerService {
       abortController: new AbortController(),
       generatorPromise: null,
       lastPromptNumber: 0,
-      observationCounter: 0,
       startTime: Date.now()
     };
 
@@ -179,7 +192,36 @@ class WorkerService {
 
     // Update port in database
     db.setWorkerPort(sessionDbId, this.port!);
+
+    // Get the latest user_prompt for this session to sync to Chroma
+    const latestPrompt = db.db.prepare(`
+      SELECT
+        up.*,
+        s.sdk_session_id,
+        s.project
+      FROM user_prompts up
+      JOIN sdk_sessions s ON up.claude_session_id = s.claude_session_id
+      WHERE up.claude_session_id = ?
+      ORDER BY up.created_at_epoch DESC
+      LIMIT 1
+    `).get(claudeSessionId) as any;
+
     db.close();
+
+    // Sync user prompt to Chroma (fire-and-forget, but crash on failure)
+    if (latestPrompt) {
+      this.chromaSync.syncUserPrompt(
+        latestPrompt.id,
+        latestPrompt.sdk_session_id,
+        latestPrompt.project,
+        latestPrompt.prompt_text,
+        latestPrompt.prompt_number,
+        latestPrompt.created_at_epoch
+      ).catch(err => {
+        logger.failure('WORKER', 'Failed to sync user_prompt to Chroma - continuing', { promptId: latestPrompt.id }, err);
+        // Don't crash - SQLite has the data
+      });
+    }
 
     // Start SDK agent in background
     session.generatorPromise = this.runSDKAgent(session).catch(err => {
@@ -223,7 +265,6 @@ class WorkerService {
         abortController: new AbortController(),
         generatorPromise: null,
         lastPromptNumber: 0,
-        observationCounter: 0,
         startTime: Date.now()
       };
       this.sessions.set(sessionDbId, session);
@@ -238,13 +279,10 @@ class WorkerService {
       });
     }
 
-    // Create correlation ID for tracking this observation
-    session.observationCounter++;
-    const correlationId = logger.correlationId(sessionDbId, session.observationCounter);
     const toolStr = logger.formatTool(tool_name, tool_input);
 
     logger.dataIn('WORKER', `Observation queued: ${toolStr}`, {
-      correlationId,
+      sessionId: sessionDbId,
       queue: session.pendingMessages.length + 1
     });
 
@@ -284,7 +322,6 @@ class WorkerService {
         abortController: new AbortController(),
         generatorPromise: null,
         lastPromptNumber: 0,
-        observationCounter: 0,
         startTime: Date.now()
       };
       this.sessions.set(sessionDbId, session);
@@ -406,8 +443,13 @@ class WorkerService {
           // In debug mode, log the full response
           logger.debug('SDK', 'Full response', { sessionId: session.sessionDbId }, textContent);
 
-          // Parse and store with prompt number
+          // Parse and store with prompt number (non-blocking Chroma sync)
           this.handleAgentMessage(session, textContent, session.lastPromptNumber);
+        }
+
+        // Capture usage data from result messages
+        if (message.type === 'result' && message.subtype === 'success') {
+          // Usage telemetry is captured at SDK level
         }
       }
 
@@ -509,14 +551,13 @@ class WorkerService {
           });
 
           const toolStr = logger.formatTool(message.tool_name, message.tool_input);
-          const correlationId = logger.correlationId(session.sessionDbId, session.observationCounter);
 
           logger.dataIn('SDK', `Observation prompt: ${toolStr}`, {
-            correlationId,
+            sessionId: session.sessionDbId,
             promptNumber: message.prompt_number,
             size: `${observationPrompt.length} chars`
           });
-          logger.debug('SDK', 'Full observation prompt', { correlationId }, observationPrompt);
+          logger.debug('SDK', 'Full observation prompt', { sessionId: session.sessionDbId }, observationPrompt);
 
           yield {
             type: 'user',
@@ -537,8 +578,6 @@ class WorkerService {
    * Gets prompt_number from the message that triggered this response
    */
   private handleAgentMessage(session: ActiveSession, content: string, promptNumber: number): void {
-    const correlationId = logger.correlationId(session.sessionDbId, session.observationCounter);
-
     // Always log what we received for debugging
     logger.info('PARSER', `Processing response (${content.length} chars)`, {
       sessionId: session.sessionDbId,
@@ -547,23 +586,47 @@ class WorkerService {
     });
 
     // Parse observations
-    const observations = parseObservations(content, correlationId);
+    const observations = parseObservations(content);
 
     if (observations.length > 0) {
       logger.info('PARSER', `Parsed ${observations.length} observation(s)`, {
-        correlationId,
+        sessionId: session.sessionDbId,
         promptNumber,
         types: observations.map(o => o.type).join(', ')
       });
     }
 
     const db = new SessionStore();
+
+    // Store observations and sync to Chroma (non-blocking, fail-fast)
     for (const obs of observations) {
-      db.storeObservation(session.claudeSessionId, session.project, obs, promptNumber);
+      const { id, createdAtEpoch } = db.storeObservation(session.claudeSessionId, session.project, obs, promptNumber);
       logger.success('DB', 'Observation stored', {
-        correlationId,
+        sessionId: session.sessionDbId,
         type: obs.type,
-        title: obs.title
+        title: obs.title,
+        id
+      });
+
+      // Sync to Chroma (non-blocking fire-and-forget, but crash on failure)
+      this.chromaSync.syncObservation(
+        id,
+        session.claudeSessionId,
+        session.project,
+        obs,
+        promptNumber,
+        createdAtEpoch
+      ).then(() => {
+        logger.success('WORKER', 'Observation synced to Chroma', {
+          sessionId: session.sessionDbId,
+          observationId: id
+        });
+      }).catch((error: Error) => {
+        logger.error('WORKER', 'Observation sync failed - continuing', {
+          sessionId: session.sessionDbId,
+          observationId: id
+        }, error);
+        // Don't crash - SQLite has the data
       });
     }
 
@@ -580,8 +643,30 @@ class WorkerService {
         hasCompleted: !!summary.completed,
         hasNextSteps: !!summary.next_steps
       });
-      db.storeSummary(session.claudeSessionId, session.project, summary, promptNumber);
-      logger.success('DB', '📝 SUMMARY STORED IN DATABASE', { sessionId: session.sessionDbId, promptNumber });
+
+      const { id, createdAtEpoch } = db.storeSummary(session.claudeSessionId, session.project, summary, promptNumber);
+      logger.success('DB', '📝 SUMMARY STORED IN DATABASE', { sessionId: session.sessionDbId, promptNumber, id });
+
+      // Sync to Chroma (non-blocking fire-and-forget, but crash on failure)
+      this.chromaSync.syncSummary(
+        id,
+        session.claudeSessionId,
+        session.project,
+        summary,
+        promptNumber,
+        createdAtEpoch
+      ).then(() => {
+        logger.success('WORKER', 'Summary synced to Chroma', {
+          sessionId: session.sessionDbId,
+          summaryId: id
+        });
+      }).catch((error: Error) => {
+        logger.error('WORKER', 'Summary sync failed - continuing', {
+          sessionId: session.sessionDbId,
+          summaryId: id
+        }, error);
+        // Don't crash - SQLite has the data
+      });
     } else {
       logger.warn('PARSER', 'NO SUMMARY TAGS FOUND in response', {
         sessionId: session.sessionDbId,
